@@ -1,14 +1,16 @@
 """
-镜链态制备（mirror chain）
+Mirror-chain state preparation.
 
-从 |0...0> 出发，用 Grover 迭代逐个放大 |0>, |1>, ...，每步只放大到指定振幅，
-最后一次迭代用相位匹配做到精确，剩下的态保持等幅。
+Starting from |0...0>, Grover-type iterations amplify |0>, |1>, ... one after
+another; each step amplifies only up to the prescribed amplitude, and the last
+iteration is phase-matched so that the step lands exactly on target. The
+remaining states keep a uniform amplitude.
 
-用法：
-    1. 改文件最下面的「输入区」（n、targets、scale）
+Usage:
+    1. edit the "input" block at the bottom of this file (n, targets, scale)
     2. python main.py
 
-想看每一步的演化，把末尾 show_steps(...) 那一行的注释去掉。
+To see the evolution step by step, uncomment the show_steps(...) call at the end.
 """
 from __future__ import annotations
 
@@ -18,14 +20,15 @@ import numpy as np
 
 
 # ======================================================================
-# 1. 经典规划：只在二维平面里算，不需要 2^n 的态矢量
+# 1. Classical planning: 2x2 plane arithmetic, no 2^n state vector
 # ======================================================================
 def solve_phases(theta, a, tau):
-    """求最后一次迭代的两个相位 (phi, vphi)，使 |k> 上的振幅恰为 tau。
+    """Phases (phi, vphi) of the last iteration, so that |k> gets amplitude tau.
 
-    平面里状态是 (cos a, sin a)，|s_k> = (cos θ, sin θ)。
-    S_k 把 |k> 乘上 e^{i vphi}，R_k 是绕 |s_k> 的相位反射。
-    |k> 分量 = e^{i vphi} u - v（u, v 见下），令其模长 = tau 解出相位。
+    In the plane the state is (cos a, sin a) and |s_k> = (cos theta, sin theta).
+    S_k multiplies |k> by e^{i vphi}; R_k is the phase reflection about |s_k>.
+    The |k> component is e^{i vphi} u - v (see below); setting its modulus to
+    tau gives the phases.
     """
     st, ct = np.sin(theta), np.cos(theta)
     best = None
@@ -40,40 +43,43 @@ def solve_phases(theta, a, tau):
         if abs(cv) <= 1 and (best is None or abs(cv) < best[0]):
             best = (abs(cv), phi, np.angle(v) - np.angle(u) + np.arccos(cv))
     if best is None:
-        raise RuntimeError(f"tau={tau:.4g} 找不到可行相位")
+        raise RuntimeError(f"no feasible phases for tau={tau:.4g}")
     return best[1], best[2]
 
 
 def _plane_ops(theta):
-    """二维平面 (e1=|s_{k+1}>, e2=|k>) 下的两个相位反射。"""
+    """The two phase reflections in the plane (e1=|s_{k+1}>, e2=|k>)."""
     s = np.array([np.cos(theta), np.sin(theta)], complex)
 
-    def phase_on_k(ph, v):        # S_k：|k> 乘 e^{i ph}
+    def phase_on_k(ph, v):        # S_k: multiply |k> by e^{i ph}
         return v * np.array([1, np.exp(1j * ph)])
 
-    def phase_on_s(ph, v):        # R_k：绕 |s_k> 反射
+    def phase_on_s(ph, v):        # R_k: reflect about |s_k>
         return v - (1 - np.exp(1j * ph)) * s * np.dot(s, v)
 
     return s, phase_on_k, phase_on_s
 
 
 def plan_chain(n, targets, scale=1.0):
-    """算出每一步要几次标准 Grover、最后两个相位、以及收尾的相位对齐。
+    """Work out the standard-iteration counts, the tuned phases and the alignment.
 
-    返回 dict：steps（每步 k / n_std / phi / vphi / tau）、fixes、full_target。
+    Returns a dict with steps (k / n_std / phi / vphi / tau), fixes and
+    full_target.
     """
     N = 1 << n
     t = np.asarray(targets, complex) * scale
     K = len(t)
     if not (1 <= K <= N - 1):
-        raise ValueError(f"需要 1 <= K <= {N-1}，现在 K={K}")
+        raise ValueError(f"need 1 <= K <= {N-1}, got K={K}")
     weight = float(np.sum(abs(t) ** 2))
     if weight > 1 - 1e-12:
-        raise ValueError(f"目标态总概率 {weight:.4f} >= 1，剩余态没有概率可分")
+        raise ValueError(
+            f"targets carry probability {weight:.4f} >= 1; nothing left for the tail"
+        )
     if np.any(abs(t) < 1e-12):
-        raise ValueError("目标振幅不能恰好为 0（可改成 1e-6）")
+        raise ValueError("a target amplitude is exactly 0; use 1e-6 instead")
 
-    c = 1.0 + 0j                    # 活跃部分 = c·|s_k>
+    c = 1.0 + 0j                    # active part = c * |s_k>
     steps, settled = [], []
     for k in range(K):
         theta = np.arcsin(1 / np.sqrt(N - k))
@@ -95,7 +101,7 @@ def plan_chain(n, targets, scale=1.0):
                 done = True
                 break
         if not done:
-            raise RuntimeError(f"第 {k} 步找不到可行相位（tau={tau:.4g}）")
+            raise RuntimeError(f"no feasible phases at step {k} (tau={tau:.4g})")
         steps.append(dict(k=k, n_std=n_std, phi=phi, vphi=vphi, tau=tau))
         settled.append(c * psi[1])
         c = c * psi[0]
@@ -108,10 +114,10 @@ def plan_chain(n, targets, scale=1.0):
 
 
 # ======================================================================
-# 2. Qiskit 电路
+# 2. Qiskit circuit
 # ======================================================================
 def _add_ctrl(circ, gate, target, ctrls):
-    """把 gate 加在 target 上，控制位是 ctrls = {qubit: 0 或 1}。"""
+    """Append gate on target, controlled on ctrls = {qubit: 0 or 1}."""
     if not ctrls:
         circ.append(gate, [target])
         return
@@ -121,7 +127,7 @@ def _add_ctrl(circ, gate, target, ctrls):
 
 
 def _phase_on_state(circ, n, k, phi):
-    """给基态 |k> 乘 e^{i phi}（phi=π 就是翻符号）。"""
+    """Multiply the basis state |k> by e^{i phi} (phi = pi flips the sign)."""
     from qiskit.circuit.library import MCPhaseGate
 
     zeros = [q for q in range(n) if not (k >> q) & 1]
@@ -136,7 +142,7 @@ def _phase_on_state(circ, n, k, phi):
 
 
 def _uniform_range(circ, n, N, M):
-    """V_M|0> = [0, M) 上的均匀叠加（论文算法 1）。"""
+    """V_M|0> = uniform superposition over [0, M) (Algorithm 1 of the paper)."""
     from qiskit.circuit.library import HGate, RYGate
 
     if M == N:
@@ -161,7 +167,7 @@ def _uniform_range(circ, n, N, M):
 
 
 def _a_circuit(n, N, k):
-    """A_k|0> = |s_k>：先做 [0, N-k) 的均匀叠加，再整体翻转比特。"""
+    """A_k|0> = |s_k>: uniform superposition over [0, N-k), then flip all bits."""
     from qiskit import QuantumCircuit
 
     A = QuantumCircuit(n, name=f"A_{k}")
@@ -172,7 +178,7 @@ def _a_circuit(n, N, k):
 
 
 def _q_circuit(n, A, k, phi, vphi):
-    """一次迭代 Q = R_k(phi)·S_k(vphi)，其中 R_k = A·S_0·A†。"""
+    """One iteration Q = R_k(phi) S_k(vphi), with R_k = A S_0 A^dagger."""
     from qiskit import QuantumCircuit
 
     c = QuantumCircuit(n)
@@ -184,7 +190,7 @@ def _q_circuit(n, A, k, phi, vphi):
 
 
 def build_circuit(n, plan):
-    """把计划翻译成电路，返回 (qc, step_circuits, fix_layer)。"""
+    """Turn the plan into a circuit; returns (qc, step_circuits, fix_layer)."""
     from qiskit import QuantumCircuit
 
     N = plan["N"]
@@ -211,7 +217,7 @@ def build_circuit(n, plan):
 
 
 # ======================================================================
-# 3. 运行 / 输出
+# 3. Run / output
 # ======================================================================
 def print_schedule(plan):
     print(f"n={plan['n']}  N={plan['N']}  K={plan['K']}")
@@ -232,7 +238,7 @@ def run(n, targets, scale=1.0, verify=True, verbose=False, plot=False):
     if not verify:
         return qc, None
     if n > 12:
-        print("n > 12, skip statevector verification")
+        print("n > 12, skipping state-vector verification")
         return qc, None
 
     from qiskit.quantum_info import Statevector
@@ -244,8 +250,8 @@ def run(n, targets, scale=1.0, verify=True, verbose=False, plot=False):
         amp = np.abs(sv.data) * unit
         tgt = np.abs(plan["full_target"]) * unit
         if verbose:
-            print(f"  step {k}: {n_std} 次标准 + 1 次调相，"
-                  f"|{k}> 振幅 {amp[k]:.6f}（目标 {tgt[k]:.6f}）")
+            print(f"  step {k}: {n_std} standard + 1 tuned iteration, "
+                  f"|{k}> amplitude {amp[k]:.6f} (target {tgt[k]:.6f})")
         if plot:
             plot_step(k, amp, tgt)
     sv = sv.evolve(fix)
@@ -260,7 +266,7 @@ def run(n, targets, scale=1.0, verify=True, verbose=False, plot=False):
 
 
 def plot_step(k, amp, tgt, out_dir="figs"):
-    """把第 k 步之后的振幅画成柱状图，存成 PNG。需要 matplotlib。"""
+    """Bar plot of the amplitudes after step k, saved as PNG (needs matplotlib)."""
     import os
 
     import matplotlib
@@ -295,25 +301,27 @@ def _h_layer(n):
 
 
 def show_steps(n, targets, scale=1.0):
-    """逐步打印每个态的振幅，并把每一步的图画到 figs/。"""
+    """Print the amplitude of each state step by step, and save figures to figs/."""
     return run(n, targets, scale, verbose=True, plot=True)
 
 
 # ======================================================================
-# 输入区：改这里，然后 python main.py
+# Input: edit here, then run `python main.py`
 # ======================================================================
-n = 10                                                  # qubit 数
+n = 10                                                  # number of qubits
 
-# 前 K 个态的目标振幅，写成 √N·t_k（以初始均匀振幅 1/√N 为单位）
+# target amplitudes of the first K states, written as sqrt(N) * t_k
+# (in units of the initial uniform amplitude 1/sqrt(N))
 targets = np.sqrt([200, 100, 50, 30, 20, 30, 40, 30])
 scale = 1.0 / np.sqrt(2 ** n)
 
-# 也可以直接给真实振幅（可以是复数，虚部用 j），把上面两行换成：
+# you can also give the real amplitudes directly (complex allowed, imaginary
+# part with j) by replacing the two lines above with:
 # targets = np.array([0.44, 0.31j, -0.22, 0.25 + 0.1j])
 # scale = 1.0
 
 if __name__ == "__main__":
     run(n, targets, scale)
 
-    # 想看每一步的演化：取消下面这行的注释
+    # to follow the evolution step by step, uncomment the next line
     # show_steps(n, targets, scale)
